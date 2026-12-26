@@ -68,7 +68,7 @@ def screenshots(main):
         return set((Path(videos.value) / "PadClip").glob("Screenshot-*.png"))
 
     before = files()
-    click(main, 2)
+    UI.SendMessageW(UI.GetDlgItem(main, 2), 0xF5, 0, 0)  # Minimize, keep listening.
     key(0x75, True)
     try:
         wait(lambda: files() - before, "PNG creation")
