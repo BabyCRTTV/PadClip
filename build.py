@@ -30,13 +30,14 @@ def build():
             objects.append(obj)
         res = out / "resources.o"
         subprocess.run([rc, "--preprocessor", cc, "--preprocessor-arg=-E",
-                        "--preprocessor-arg=-xc", "padclip.rc", "-O", "coff", "-o", res],
+                        "--preprocessor-arg=-xc", "--preprocessor-arg=-DRC_INVOKED",
+                        "padclip.rc", "-O", "coff", "-o", res],
                        cwd=ROOT, check=True)
         exe = out / "PadClip.exe"
         subprocess.run([cxx, *objects, res, "-municode", "-mwindows", "-static", "-s",
                         "-Wl,--no-insert-timestamp", "-lcrypt32", "-lwtsapi32", "-ld3d11", "-ldxgi",
                         "-lmfreadwrite", "-lmfplat", "-lmfuuid", "-lole32", "-luuid",
-                        "-lgdi32", "-lshell32", "-lshlwapi", "-ladvapi32", "-lxinput1_4",
+                        "-lwindowscodecs", "-lgdi32", "-lshell32", "-lshlwapi", "-ladvapi32", "-lxinput1_4",
                         "-o", exe], check=True)
         with ZipFile(PACKAGE, "w", ZIP_DEFLATED) as package:
             package.write(exe, "PadClip.exe")
@@ -46,7 +47,7 @@ def build():
                          "padclip.rc", "PadClip.manifest", "PadClip.ico", "updater.ps1", "release.txt", "build.py"):
                 package.write(ROOT / name, name)
     feed = {"version": version, "sha256": hashlib.sha256(PACKAGE.read_bytes()).hexdigest()}
-    (ROOT / "update.json").write_text(json.dumps(feed, indent=2) + "\n", encoding="utf-8")
+    (ROOT / "update.json").write_bytes((json.dumps(feed, indent=2) + "\n").encode("utf-8"))
 
 
 if __name__ == "__main__":

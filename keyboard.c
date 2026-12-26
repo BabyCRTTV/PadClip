@@ -2,8 +2,16 @@
 #include <stddef.h>
 #include <strsafe.h>
 
-static KeyBinding saved, draft;
-static KeyState state;
+typedef struct {
+  KeyBinding binding;
+  KeyState state;
+  const wchar_t *value;
+  BOOL enabled;
+} Shortcut;
+static Shortcut recording = {.value = L"KeyboardShortcutV1"};
+static Shortcut screenshot = {.value = L"ScreenshotShortcutV1"};
+static Shortcut *editing;
+static KeyBinding draft;
 static HWND editor;
 static BOOL listening;
 static int stepIndex;
@@ -109,28 +117,91 @@ static BOOL registerKeyboard(HWND owner, BOOL on) {
   return TRUE;
 }
 
-BOOL keyboardReady(void) { return listening && saved.count; }
+static BOOL configured(void) {
+  return (recording.enabled && recording.binding.count) ||
+         (screenshot.enabled && screenshot.binding.count);
+}
 
-void keyboardReset(void) { ZeroMemory(&state, sizeof(state)); }
+BOOL keyboardReady(void) { return listening && configured(); }
+
+void keyboardReset(void) {
+  ZeroMemory(&recording.state, sizeof(KeyState));
+  ZeroMemory(&screenshot.state, sizeof(KeyState));
+}
 void keyboardDismiss(void) {
   if (editor)
     EndDialog(editor, IDCANCEL);
 }
 
-void keyboardLoad(HWND owner, const wchar_t *config) {
-  DWORD size = sizeof(saved);
-  if (RegGetValueW(HKEY_CURRENT_USER, config, L"KeyboardShortcutV1",
-                   RRF_RT_REG_BINARY, NULL, &saved, &size) != ERROR_SUCCESS ||
-      size != sizeof(saved) || !valid(&saved))
-    ZeroMemory(&saved, sizeof(saved));
-  if (saved.count && !registerKeyboard(owner, TRUE))
-    SetWindowTextW(GetDlgItem(owner, 8), L"Retry keyboard shortcut");
+// A shorter shortcut must not fire partway through entering the other one.
+// Match either side of generic modifiers and ignore the order within a chord.
+static BOOL subset(const KeyChord *a, const KeyChord *b) {
+  for (int i = 0; i < a->count; ++i) {
+    BYTE k = a->key[i];
+    int j = 0;
+    for (; j < b->count; ++j)
+      if (k == family(b->key[j]) || family(k) == b->key[j] || k == b->key[j])
+        break;
+    if (j == b->count)
+      return FALSE;
+  }
+  return TRUE;
 }
 
-BOOL keyboardInput(HRAWINPUT handle, BOOL enabled) {
-  if (!enabled || !saved.count || editor) {
-    keyboardReset();
+static BOOL conflicts(const KeyBinding *a, const KeyBinding *b) {
+  if (!a->count || !b->count)
     return FALSE;
+  for (int i = 0; i < min(a->count, b->count); ++i)
+    if (!subset(&a->step[i], &b->step[i]) && !subset(&b->step[i], &a->step[i]))
+      return FALSE;
+  return TRUE;
+}
+
+static void loadShortcut(Shortcut *shortcut, const wchar_t *config) {
+  KeyBinding *b = &shortcut->binding;
+  DWORD size = sizeof(*b);
+  if (RegGetValueW(HKEY_CURRENT_USER, config, shortcut->value,
+                   RRF_RT_REG_BINARY, NULL, b, &size) != ERROR_SUCCESS ||
+      size != sizeof(*b) || !valid(b))
+    ZeroMemory(b, sizeof(*b));
+}
+
+void keyboardLoad(HWND owner, const wchar_t *config, BOOL record, BOOL shots) {
+  keyboardReset();
+  recording.enabled = record;
+  screenshot.enabled = shots;
+  loadShortcut(&recording, config);
+  loadShortcut(&screenshot, config);
+  if (conflicts(&recording.binding, &screenshot.binding))
+    screenshot.binding.count = 0;
+  if (!configured() && listening)
+    registerKeyboard(owner, FALSE);
+  if (configured() && !listening && !registerKeyboard(owner, TRUE)) {
+    if (recording.binding.count)
+      SetWindowTextW(GetDlgItem(owner, 8), L"Retry recording keys");
+    if (screenshot.binding.count)
+      SetWindowTextW(GetDlgItem(owner, 9), L"Retry screenshot keys");
+  }
+}
+
+static BOOL matches(Shortcut *shortcut, BYTE key, BOOL down, ULONGLONG now) {
+  if (!shortcut->enabled)
+    return FALSE;
+  KeyState *state = &shortcut->state;
+  const KeyBinding *binding = &shortcut->binding;
+  // Some keyboards emit only a break for Print Screen or a make for Pause.
+  BOOL makeOnly = key == VK_PAUSE && down;
+  BOOL breakOnly = key == VK_SNAPSHOT && !down && !state->down[key];
+  BOOL fire = keyTransition(state, binding, key, down || breakOnly, now);
+  if (makeOnly || breakOnly)
+    keyTransition(state, binding, key, FALSE, now);
+  return fire;
+}
+
+KeyAction keyboardInput(HRAWINPUT handle, BOOL enabled) {
+  if (!enabled || !keyboardReady() || editor) {
+    keyboardReset();
+    return KEY_NONE;
   }
   RAWINPUT input;
   UINT size = sizeof(input);
@@ -139,11 +210,11 @@ BOOL keyboardInput(HRAWINPUT handle, BOOL enabled) {
   if (bytes == (UINT)-1 ||
       bytes < offsetof(RAWINPUT, data) + sizeof(RAWKEYBOARD) ||
       input.header.dwType != RIM_TYPEKEYBOARD)
-    return FALSE;
+    return KEY_NONE;
   RAWKEYBOARD k = input.data.keyboard;
   if (k.VKey < VK_BACK || k.VKey >= 255 ||
       k.MakeCode == KEYBOARD_OVERRUN_MAKE_CODE)
-    return FALSE;
+    return KEY_NONE;
   BYTE key = (BYTE)k.VKey;
   BOOL extended = (k.Flags & RI_KEY_E0) != 0;
   if (key == VK_SHIFT)
@@ -154,18 +225,11 @@ BOOL keyboardInput(HRAWINPUT handle, BOOL enabled) {
     key = extended ? VK_RMENU : VK_LMENU;
   else if (key == VK_RETURN && extended)
     key = NUM_ENTER;
-  // Some keyboards emit only a break for Print Screen or only a make for Pause.
   ULONGLONG now = GetTickCount64();
   BOOL down = !(k.Flags & RI_KEY_BREAK);
-  if (key == VK_SNAPSHOT && !down && !state.down[key]) {
-    BOOL fire = keyTransition(&state, &saved, key, TRUE, now);
-    keyTransition(&state, &saved, key, FALSE, now);
-    return fire;
-  }
-  BOOL fire = keyTransition(&state, &saved, key, down, now);
-  if (key == VK_PAUSE && down)
-    keyTransition(&state, &saved, key, FALSE, now);
-  return fire;
+  BOOL record = matches(&recording, key, down, now);
+  BOOL shot = matches(&screenshot, key, down, now);
+  return shot ? KEY_SCREENSHOT : record ? KEY_RECORD : KEY_NONE;
 }
 
 // Rows are laid out as a keyboard. The separate key list includes less common
@@ -344,7 +408,9 @@ static INT_PTR CALLBACK picker(HWND dialog, UINT msg, WPARAM w, LPARAM l) {
   (void)l;
   if (msg == WM_INITDIALOG) {
     editor = dialog;
-    draft = saved;
+    draft = editing->binding;
+    if (editing == &screenshot)
+      SetWindowTextW(dialog, L"Screenshot shortcut");
     stepIndex = 0;
     const wchar_t *pages[] = {L"Main keyboard", L"Navigation and number pad",
                               L"Function and media keys"};
@@ -413,23 +479,32 @@ static INT_PTR CALLBACK picker(HWND dialog, UINT msg, WPARAM w, LPARAM l) {
     return TRUE;
   case IDOK: {
     HWND owner = GetParent(dialog);
-    if (draft.count && !registerKeyboard(owner, TRUE)) {
+    Shortcut *other = editing == &screenshot ? &recording : &screenshot;
+    if (conflicts(&draft, &other->binding)) {
+      MessageBoxW(dialog, L"These keys overlap the other shortcut. Choose a "
+                          L"different key or sequence for recording and screenshots.",
+                  L"Shortcut conflict", MB_ICONWARNING);
+      return TRUE;
+    }
+    if ((draft.count || (other->enabled && other->binding.count)) && !listening &&
+        !registerKeyboard(owner, TRUE)) {
       MessageBoxW(dialog, L"Windows could not enable keyboard shortcuts.",
                   L"PadClip", MB_ICONWARNING);
       return TRUE;
     }
-    if (RegSetKeyValueW(HKEY_CURRENT_USER, configPath, L"KeyboardShortcutV1",
+    if (RegSetKeyValueW(HKEY_CURRENT_USER, configPath, editing->value,
                         REG_BINARY, &draft, sizeof(draft)) != ERROR_SUCCESS) {
-      if (!saved.count && draft.count)
+      if (!configured() && listening)
         registerKeyboard(owner, FALSE);
       MessageBoxW(dialog, L"Windows could not save the keyboard shortcut.",
                   L"PadClip", MB_ICONWARNING);
       return TRUE;
     }
-    if (!draft.count && saved.count)
+    editing->binding = draft;
+    if (!configured() && listening)
       registerKeyboard(owner, FALSE);
-    saved = draft;
-    SetWindowTextW(GetDlgItem(owner, 8), L"Keyboard shortcut");
+    SetWindowTextW(GetDlgItem(owner, 8), L"Recording keys");
+    SetWindowTextW(GetDlgItem(owner, 9), L"Screenshot shortcut");
     EndDialog(dialog, IDOK);
     return TRUE;
   }
@@ -440,7 +515,8 @@ static INT_PTR CALLBACK picker(HWND dialog, UINT msg, WPARAM w, LPARAM l) {
   return TRUE;
 }
 
-void keyboardEdit(HWND owner, const wchar_t *config) {
+void keyboardEdit(HWND owner, const wchar_t *config, KeyAction action) {
+  editing = action == KEY_SCREENSHOT ? &screenshot : &recording;
   configPath = config;
   keyboardReset();
   DialogBoxParamW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(KEYBOARD_DIALOG),

@@ -26,6 +26,10 @@ HRESULT captureClip(HWND window, HANDLE stop, wchar_t *out, size_t n, const wcha
   return E_NOTIMPL;
 }
 
+HRESULT captureScreenshot(wchar_t *out, size_t n) {
+  return E_NOTIMPL;
+}
+
 // Windows ordinarily caps the track size at the physical host desktop.
 // Supply the same maximum a real monitor of this test size would provide.
 static WNDPROC appProc;

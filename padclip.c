@@ -7,7 +7,14 @@
 #include "updates.h"
 #include "keyboard.h"
 
-static HWND mainwin, binding, status, change, updateButton, keyboardButton;
+static HWND mainwin, binding, status, change, updateButton, keyboardButton, screenshotButton;
+static HANDLE shotWorker;
+static wchar_t shotPath[MAX_PATH];
+extern HRESULT captureScreenshot(wchar_t *, size_t);
+
+static HWND disableRecordingBox, disableScreenshotsBox;
+static BOOL recordingOff, screenshotsOff;
+static void refreshControls(void);
 static const wchar_t *buttons[] = {L"D-pad Up",
                                    L"D-pad Down",
                                    L"D-pad Left",
@@ -78,19 +85,19 @@ static void minimize(BOOL useTray) {
   } else
     ShowWindow(mainwin, SW_MINIMIZE);
 }
-static BOOL readTrayPreference(const wchar_t *name) {
+static BOOL readPreference(const wchar_t *name) {
   DWORD value = 0, size = sizeof(value);
   return RegGetValueW(HKEY_CURRENT_USER, config, name, RRF_RT_REG_DWORD, NULL,
                       &value, &size) == ERROR_SUCCESS && value != 0;
 }
-static void saveTrayPreference(HWND box, const wchar_t *name, BOOL *setting) {
+static void savePreference(HWND box, const wchar_t *name, BOOL *setting) {
   DWORD value = SendMessageW(box, BM_GETCHECK, 0, 0) == BST_CHECKED;
   if (RegSetKeyValueW(HKEY_CURRENT_USER, config, name, REG_DWORD, &value,
                       sizeof(value)) == ERROR_SUCCESS) {
     *setting = value;
   } else {
     SendMessageW(box, BM_SETCHECK, *setting, 0);
-    MessageBoxW(mainwin, L"Could not save the system tray preference.", L"PadClip",
+    MessageBoxW(mainwin, L"Could not save the setting.", L"PadClip",
                 MB_ICONWARNING);
   }
 }
@@ -285,8 +292,7 @@ static DWORD inputs(XINPUT_GAMEPAD p) {
 }
 static void finish(void) {
   learning = FALSE;
-  EnableWindow(updateButton, TRUE);
-  EnableWindow(keyboardButton, TRUE);
+  refreshControls();
   owner = -1;
   candidate = 0;
   show(change, L"Change shortcut");
@@ -296,6 +302,19 @@ extern HRESULT captureClip(HWND, HANDLE, wchar_t *, size_t, const wchar_t **);
 static HWND notice, details, recordButton;
 static HANDLE stopEvent, worker;
 static BOOL closing, stopping, updating;
+
+static void refreshControls(void) {
+  BOOL idle = !updating && !closing;
+  BOOL edit = idle && !worker && !learning;
+  EnableWindow(binding, !recordingOff);
+  EnableWindow(change, idle && !worker && !recordingOff);
+  EnableWindow(recordButton, idle && !learning && !recordingOff && !stopping);
+  EnableWindow(keyboardButton, edit && !recordingOff);
+  EnableWindow(screenshotButton, idle && !learning && !screenshotsOff);
+  EnableWindow(updateButton, edit && !shotWorker);
+  EnableWindow(disableRecordingBox, idle);
+  EnableWindow(disableScreenshotsBox, idle);
+}
 
 static wchar_t path[MAX_PATH];
 static const wchar_t *stage;
@@ -307,7 +326,7 @@ static void stopVibration(void) {
     vibratingPad = -1;
   }
 }
-static void notify(const wchar_t *message) {
+static void banner(const wchar_t *message) {
   show(details, message);
   show(notice, message);
   RECT area;
@@ -315,6 +334,9 @@ static void notify(const wchar_t *message) {
   SetWindowPos(notice, HWND_TOPMOST, area.right - 380, area.top + 18, 360, 78,
                SWP_NOACTIVATE | SWP_SHOWWINDOW);
   SetTimer(mainwin, 2, 3600, NULL);
+}
+static void notify(const wchar_t *message) {
+  banner(message);
   if (activePad >= 0) {
     XINPUT_VIBRATION v = {16000, 22000};
     stopVibration();
@@ -323,6 +345,24 @@ static void notify(const wchar_t *message) {
     SetTimer(mainwin, 3, 160, NULL);
   }
 }
+static DWORD WINAPI runScreenshot(void *unused) {
+  (void)unused;
+  HRESULT hr = captureScreenshot(shotPath, MAX_PATH);
+  PostMessageW(mainwin, WM_APP + 5, (WPARAM)(DWORD)hr, 0);
+  return 0;
+}
+
+static void takeScreenshot(void) {
+  // Bound memory to one full-resolution image. Never queue stale captures.
+  if (shotWorker || screenshotsOff)
+    return;
+  shotWorker = CreateThread(NULL, 0, runScreenshot, NULL, 0, NULL);
+  if (shotWorker)
+    EnableWindow(updateButton, FALSE);
+  else
+    banner(L"Could not start screenshot capture.");
+}
+
 static DWORD WINAPI runCapture(void *unused) {
   (void)unused;
   HRESULT hr = captureClip(mainwin, stopEvent, path, MAX_PATH, &stage);
@@ -330,13 +370,14 @@ static DWORD WINAPI runCapture(void *unused) {
   return 0;
 }
 static void toggle(void) {
-  if (updating || closing)
+  if (updating || closing || (recordingOff && !worker))
     return;
   if (worker) {
     if (!stopping) {
       stopping = TRUE;
       SetEvent(stopEvent);
       show(details, L"Saving clip...");
+      refreshControls();
     }
     return;
   }
@@ -355,15 +396,14 @@ static void toggle(void) {
   EnableWindow(updateButton, FALSE);
   show(details, L"Starting recorder...");
   show(recordButton, L"Stop and save");
-  EnableWindow(change, FALSE);
-  EnableWindow(keyboardButton, FALSE);
+  refreshControls();
 }
 static void poll(void) {
   DWORD m[4] = {0};
   BOOL connected[4] = {0}, any = FALSE, neutral = TRUE;
   static ULONGLONG nextProbe[4];
   ULONGLONG now = GetTickCount64();
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; !recordingOff && i < 4; i++) {
     if (now < nextProbe[i])
       continue;
     XINPUT_STATE state;
@@ -380,6 +420,12 @@ static void poll(void) {
   if (timerDelay != delay) {
     SetTimer(mainwin, 1, delay, NULL);
     timerDelay = delay;
+  }
+  if (recordingOff) {
+    show(status, screenshotsOff ? L"Recording and screenshots are disabled."
+                 : keyboardReady() ? L"Screenshot shortcut ready."
+                                   : L"Choose a screenshot shortcut in Settings.");
+    return;
   }
   if (learning) {
     if (!any || (owner >= 0 && !connected[owner])) {
@@ -507,7 +553,7 @@ static void fitToDisplay(HWND window, RECT requested) {
 
 static RECT mediumBounds(HWND window) {
   RECT area = workArea(window);
-  SIZE preferred = outerSize(552, 396);
+  SIZE preferred = outerSize(552, 408);
   int width = min(preferred.cx, MulDiv(area.right - area.left, 4, 5));
   int height = min(preferred.cy, MulDiv(area.bottom - area.top, 4, 5));
   int x = area.left + (area.right - area.left - width) / 2;
@@ -564,12 +610,14 @@ static void layout(void) {
   int checkH = content < 330 ? 40 : 30;
   int settingsY = detailsY + 58;
   int checksY = settingsY + 26;
-  BOOL stackSettings = content < 288;
-  int updateY = checksY + checkH * 3 + 6;
+  int settingsColumns = content >= 478 ? 3 : content >= 318 ? 2 : 1;
+  int featureY = checksY + 3 * checkH;
+  BOOL stackFeatures = content < 335;
+  int updateY = featureY + (stackFeatures ? 2 : 1) * checkH + 6;
   SCROLLINFO si = {0};
   si.cbSize = sizeof(si);
   si.fMask = SIF_RANGE | SIF_PAGE;
-  si.nMax = px(updateY + (stackSettings ? 80 : 36) + margin) - 1;
+  si.nMax = px(updateY + (2 / settingsColumns) * 44 + 36 + margin) - 1;
   si.nPage = client.bottom;
   SetScrollInfo(mainwin, SB_VERT, &si, TRUE);
   RECT actual;
@@ -593,10 +641,18 @@ static void layout(void) {
   place(trayBox, margin, checksY, content, checkH, scroll);
   place(closeTrayBox, margin, checksY + checkH, content, checkH, scroll);
   place(startupBox, margin, checksY + checkH * 2, content, checkH, scroll);
-  int buttonW = stackSettings ? min(content, 190) : min((content - gap) / 2, 190);
-  place(updateButton, margin, updateY, buttonW, 36, scroll);
-  place(keyboardButton, stackSettings ? margin : margin + buttonW + gap,
-        updateY + (stackSettings ? 44 : 0), buttonW, 36, scroll);
+  int half = (content - gap) / 2;
+  place(disableRecordingBox, margin, featureY, stackFeatures ? content : half, checkH, scroll);
+  place(disableScreenshotsBox, stackFeatures ? margin : margin + half + gap,
+        featureY + (stackFeatures ? checkH : 0), stackFeatures ? content : half, checkH, scroll);
+  HWND settings[] = {keyboardButton, screenshotButton, updateButton};
+  for (int i = 0; i < 3; ++i) {
+    int col = i % settingsColumns;
+    int left = col * (content + gap) / settingsColumns;
+    int right = (col + 1) * (content + gap) / settingsColumns - gap;
+    place(settings[i], margin + left, updateY + (i / settingsColumns) * 44,
+          right - left, 36, scroll);
+  }
 }
 
 static void scrollTo(int pos) {
@@ -624,10 +680,12 @@ static void scrollCommand(WPARAM command) {
 }
 
 static void exitPadClip(void) {
-  if (worker) {
+  if (worker || shotWorker) {
     closing = TRUE;
-    stopping = TRUE;
-    SetEvent(stopEvent);
+    if (worker) {
+      stopping = TRUE;
+      SetEvent(stopEvent);
+    }
     show(details, L"Saving before exit...");
   } else {
     DestroyWindow(mainwin);
@@ -647,9 +705,16 @@ static LRESULT CALLBACK handler(HWND h, UINT msg, WPARAM w, LPARAM l) {
     keyboardReset();
     break;
   case WM_INPUT:
-    if (keyboardInput((HRAWINPUT)l, !learning && !closing && !updating && IsWindowEnabled(h))) {
+    switch (keyboardInput((HRAWINPUT)l, !learning && !closing && !updating && IsWindowEnabled(h))) {
+    case KEY_SCREENSHOT:
+      takeScreenshot();
+      break;
+    case KEY_RECORD:
       activePad = -1;
       toggle();
+      break;
+    case KEY_NONE:
+      break;
     }
     break; // DefWindowProc performs foreground raw input cleanup.
   case WM_WTSSESSION_CHANGE:
@@ -732,17 +797,40 @@ static LRESULT CALLBACK handler(HWND h, UINT msg, WPARAM w, LPARAM l) {
   case WM_COMMAND:
     switch (LOWORD(w)) {
     case 8:
-      if (!worker && !learning && !updating && !closing && IsWindowEnabled(mainwin))
-        keyboardEdit(h, config);
+    case 9:
+      if (IsWindowEnabled(mainwin) && IsWindowEnabled(GetDlgItem(h, LOWORD(w))))
+        keyboardEdit(h, config, LOWORD(w) == 9 ? KEY_SCREENSHOT : KEY_RECORD);
+      break;
+    case 10:
+    case 11:
+      if (LOWORD(w) == 10) {
+        savePreference(disableRecordingBox, L"DisableRecording", &recordingOff);
+        if (recordingOff) {
+          if (learning)
+            finish();
+          if (worker && !stopping)
+            toggle(); // Finalize the current MP4 before going idle.
+          for (int i = 0; i < 4; ++i)
+            latched[i] = TRUE; // Wait for release when re-enabled.
+        }
+      } else {
+        savePreference(disableScreenshotsBox, L"DisableScreenshots", &screenshotsOff);
+      }
+      keyboardLoad(h, config, !recordingOff, !screenshotsOff);
+      refreshControls();
+      if (!worker && !shotWorker)
+        show(details, recordingOff ? L"" : L"Ready to record.");
+      poll();
       break;
     case 1:
+      if (recordingOff)
+        break;
       if (learning)
         finish();
       else {
         learning = TRUE;
         keyboardReset();
-        EnableWindow(keyboardButton, FALSE);
-        EnableWindow(updateButton, FALSE);
+        refreshControls();
         armed = FALSE;
         candidate = 0;
         owner = -1;
@@ -760,21 +848,18 @@ static LRESULT CALLBACK handler(HWND h, UINT msg, WPARAM w, LPARAM l) {
       exitPadClip();
       break;
     case 4:
-      saveTrayPreference(trayBox, L"Tray", &trayMode);
+      savePreference(trayBox, L"Tray", &trayMode);
       break;
     case 7:
-      saveTrayPreference(closeTrayBox, L"CloseToTray", &closeToTray);
+      savePreference(closeTrayBox, L"CloseToTray", &closeToTray);
       break;
     case 5:
       changeStartup();
       break;
     case 6:
-      if (!worker && !updating && !closing && !learning && beginUpdate(h)) {
+      if (!worker && !shotWorker && !updating && !closing && !learning && beginUpdate(h)) {
         updating = TRUE;
-        EnableWindow(updateButton, FALSE);
-        EnableWindow(recordButton, FALSE);
-        EnableWindow(change, FALSE);
-        EnableWindow(keyboardButton, FALSE);
+        refreshControls();
         show(updateButton, L"Checking for updates...");
         SetTimer(h, 4, 150, NULL);
       }
@@ -794,11 +879,9 @@ static LRESULT CALLBACK handler(HWND h, UINT msg, WPARAM w, LPARAM l) {
     CloseHandle(worker);
     CloseHandle(stopEvent);
     worker = NULL;
-    EnableWindow(updateButton, TRUE);
     stopEvent = NULL;
     stopping = FALSE;
-    EnableWindow(change, TRUE);
-    EnableWindow(keyboardButton, TRUE);
+    refreshControls();
     show(recordButton, L"Start recording");
     if (FAILED(hr)) {
       wchar_t error[260];
@@ -809,8 +892,26 @@ static LRESULT CALLBACK handler(HWND h, UINT msg, WPARAM w, LPARAM l) {
       notify(L"Clip saved in Videos \\ PadClip");
       show(details, path);
     }
-    if (closing)
+    if (closing && !shotWorker)
       DestroyWindow(h);
+    return 0;
+  }
+  case WM_APP + 5: {
+    HRESULT hr = (HRESULT)(DWORD)w;
+    CloseHandle(shotWorker);
+    shotWorker = NULL;
+    refreshControls();
+    if (closing) {
+      if (!worker)
+        DestroyWindow(h);
+    } else if (FAILED(hr)) {
+      wchar_t error[100];
+      StringCchPrintfW(error, ARRAYSIZE(error), L"Screenshot failed (0x%08lX).", (DWORD)hr);
+      banner(error);
+    } else {
+      banner(L"Screenshot saved in Videos \\ PadClip");
+      show(details, shotPath);
+    }
     return 0;
   }
   case WM_CLOSE:
@@ -835,10 +936,7 @@ static LRESULT CALLBACK handler(HWND h, UINT msg, WPARAM w, LPARAM l) {
         closeUpdateHandles();
         updating = FALSE;
         show(updateButton, L"Check for updates?");
-        EnableWindow(updateButton, TRUE);
-        EnableWindow(recordButton, TRUE);
-        EnableWindow(change, TRUE);
-        EnableWindow(keyboardButton, TRUE);
+        refreshControls();
         if (code)
           MessageBoxW(h, L"The update checker could not run. Please try again.",
                       L"PadClip updates", MB_ICONWARNING);
@@ -892,8 +990,10 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE prev, PWSTR cmd, int mode) {
                    NULL, &v, &size) == ERROR_SUCCESS &&
       v && !(v & ~0x03fff3ffu))
     shortcut = v;
-  trayMode = readTrayPreference(L"Tray");
-  closeToTray = readTrayPreference(L"CloseToTray");
+  recordingOff = readPreference(L"DisableRecording");
+  screenshotsOff = readPreference(L"DisableScreenshots");
+  trayMode = readPreference(L"Tray");
+  closeToTray = readPreference(L"CloseToTray");
   explorerRestart = RegisterWindowMessageW(L"TaskbarCreated");
   WNDCLASSEXW wc = {0};
   wc.cbSize = sizeof(wc);
@@ -925,15 +1025,20 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE prev, PWSTR cmd, int mode) {
   change = child(L"BUTTON", L"", 1, BS_PUSHBUTTON);
   minimizeButton = child(L"BUTTON", L"Minimize", 2, BS_PUSHBUTTON);
   recordButton = child(L"BUTTON", L"Start recording", 3, BS_PUSHBUTTON);
-  details = child(L"STATIC", L"Ready to record.", 0, SS_NOPREFIX);
+  details = child(L"STATIC", recordingOff ? L"" : L"Ready to record.", 0, SS_NOPREFIX);
   settingsLabel = child(L"STATIC", L"Settings", 0, SS_NOPREFIX);
   DWORD checkStyle = BS_AUTOCHECKBOX | BS_MULTILINE;
   trayBox = child(L"BUTTON", L"Minimize to system tray", 4, checkStyle);
   closeTrayBox = child(L"BUTTON", L"Close to system tray", 7, checkStyle);
   startupBox = child(L"BUTTON", L"", 5, checkStyle);
+  disableRecordingBox = child(L"BUTTON", L"Disable recording", 10, checkStyle);
+  disableScreenshotsBox = child(L"BUTTON", L"Disable screenshots", 11, checkStyle);
+  SendMessageW(disableRecordingBox, BM_SETCHECK, recordingOff, 0);
+  SendMessageW(disableScreenshotsBox, BM_SETCHECK, screenshotsOff, 0);
+  keyboardButton = child(L"BUTTON", L"Recording keys", 8, BS_PUSHBUTTON);
+  screenshotButton = child(L"BUTTON", L"Screenshot shortcut", 9, BS_PUSHBUTTON);
   updateButton = child(L"BUTTON", L"Check for updates?", 6, BS_PUSHBUTTON);
-  keyboardButton = child(L"BUTTON", L"Keyboard shortcut", 8, BS_PUSHBUTTON);
-  keyboardLoad(mainwin, config);
+  keyboardLoad(mainwin, config, !recordingOff, !screenshotsOff);
   controlsReady = TRUE;
   updateFont();
   fitToDisplay(mainwin, mediumBounds(mainwin));

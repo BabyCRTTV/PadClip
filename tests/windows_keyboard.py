@@ -5,7 +5,7 @@ import tempfile
 import time
 from zipfile import ZipFile
 
-from windows_update import ROOT, UI, wait
+from windows_update import ROOT, UI, wait, dismiss
 
 CTRL, F8, F9 = 0x11, 0x77, 0x78
 
@@ -26,9 +26,10 @@ def caption(control):
     return text.value
 
 
-def picker(main):
-    UI.PostMessageW(main, 0x111, 8, 0)
-    result = wait(lambda: UI.FindWindowW("#32770", "Keyboard shortcut"), "keyboard picker")
+def picker(main, button=8):
+    title = "Keyboard shortcut" if button == 8 else "Screenshot shortcut"
+    UI.PostMessageW(main, 0x111, button, 0)
+    result = wait(lambda: UI.FindWindowW("#32770", title), "keyboard picker")
     wait(lambda: UI.IsWindowVisible(result) and UI.GetDlgItem(result, 1000 + F8), "keyboard rendered")
     return result
 
@@ -41,6 +42,55 @@ def click(dialog, item):
         wait(lambda: not UI.IsWindow(dialog), "picker closed")
 
 
+def enabled(main, item):
+    return bool(UI.IsWindowEnabled(UI.GetDlgItem(main, item)))
+
+
+def screenshots(main):
+    from pathlib import Path
+    from struct import unpack
+
+    dialog = picker(main, 9)
+    click(dialog, 207)
+    click(dialog, 1000 + F8)
+    UI.PostMessageW(dialog, 0x111, 1, 0)
+    dismiss("Shortcut conflict", "overlap")
+    click(dialog, 207)
+    click(dialog, 1000 + 0x75)  # F6
+    click(dialog, 1)
+    click(main, 10)
+    assert not any(enabled(main, i) for i in (1, 3, 8))
+    assert enabled(main, 9)
+    videos = ctypes.create_unicode_buffer(260)
+    assert ctypes.windll.shell32.SHGetFolderPathW(None, 0x0E | 0x8000, None, 0, videos) == 0
+
+    def files():
+        return set((Path(videos.value) / "PadClip").glob("Screenshot-*.png"))
+
+    before = files()
+    click(main, 2)
+    key(0x75, True)
+    try:
+        wait(lambda: files() - before, "PNG creation")
+        wait(lambda: enabled(main, 6), "PNG saved")
+        key(0x75, True)  # Held key must not capture twice.
+    finally:
+        key(0x75, False)
+    time.sleep(.3)
+    new = files() - before
+    assert len(new) == 1, new
+    data = new.pop().read_bytes()
+    assert data.startswith(b"\x89PNG\r\n\x1a\n") and data[-8:-4] == b"IEND"
+    assert all(unpack(">II", data[16:24]))
+    assert caption(UI.GetDlgItem(main, 3)) == "Start recording"
+    click(main, 11)
+    assert not enabled(main, 9)
+    previous = files()
+    tap(0x75)
+    time.sleep(.4)
+    assert previous == files()
+
+
 def run():
     with tempfile.TemporaryDirectory() as folder:
         with ZipFile(ROOT / "8BitTrade-PadClip-Windows.zip") as package:
@@ -50,6 +100,17 @@ def run():
             try:
                 main = wait(lambda: UI.FindWindowW("8BitTradePadClip", None), "main window")
                 wait(lambda: UI.GetDlgItem(main, 8), "shortcut settings")
+                wait(lambda: UI.IsWindowVisible(main), "main window ready")
+                if program != exe:
+                    # Both disabled states and both shortcuts survive relaunch.
+                    assert not any(enabled(main, i) for i in (1, 3, 8, 9))
+                    click(main, 11)
+                    assert enabled(main, 9) and not enabled(main, 3)
+                    dialog = picker(main, 9)
+                    assert caption(UI.GetDlgItem(dialog, 202)) == "F6"
+                    click(dialog, 2)
+                    click(main, 10)
+                    assert all(enabled(main, i) for i in (1, 3, 8, 9))
                 dialog = picker(main)
                 if program == exe:
                     click(dialog, 207)  # Clear draft.
@@ -62,6 +123,7 @@ def run():
                     dialog = picker(main)
                     click(dialog, 207)
                     click(dialog, 2)  # Cancel preserves saved combo.
+                    screenshots(main)
                 else:
                     summary = caption(UI.GetDlgItem(dialog, 202))
                     assert summary == "Ctrl + F8  then  Ctrl + F9", repr(summary)
@@ -88,6 +150,9 @@ def run():
                         wait(lambda: caption(record) == "Stop and save", "keyboard start from tray")
                         key(F9, True)
                         key(F9, False)
+                        tap(0x75)
+                        wait(lambda: UI.FindWindowExW(main, None, "Static",
+                             "Keyboard test screenshot saved"), "screenshot during recording")
                         assert caption(record) == "Stop and save"
                         tap(F8)
                         tap(F9)
@@ -103,6 +168,13 @@ def run():
                     key(F8, True)
                     key(F8, True)
                     key(F8, False)
+                    assert caption(record) == "Stop and save"
+                    click(main, 10)
+                    wait(lambda: caption(record) == "Start recording", "disabling finalizes recording")
+                    tap(F8)
+                    assert not enabled(main, 3) and caption(record) == "Start recording"
+                    click(main, 10)
+                    tap(F8)
                     assert caption(record) == "Stop and save"
                     tap(F8)
                     wait(lambda: caption(record) == "Start recording", "single key stops recording")

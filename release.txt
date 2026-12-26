@@ -1,4 +1,6 @@
-1.4.0
-Add an optional keyboard recording shortcut alongside your controller shortcut.
+1.5.0
+Take PNG screenshots from your keyboard or a controller mapped to a key.
 
-Open Settings and choose Keyboard shortcut. Select a single key or keys to hold together. Choose Next step to build an ordered sequence, such as Ctrl+K followed by Ctrl+R. Use the same shortcut to start and stop recording, including from the tray.
+Choose Settings > Screenshot shortcut to set a key, combination or sequence. Screenshots save beside your clips in Videos\PadClip, even from the tray or while recording.
+
+Disable recording and Disable screenshots work independently. PadClip remembers both settings and keeps your shortcuts. Disabling recording saves any clip in progress.

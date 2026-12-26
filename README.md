@@ -8,7 +8,7 @@ Your saved controller shortcut is retained. The default is LB + RB pressed toget
 Press and release the shortcut to start. Repeat to stop and save.
 Change shortcut learns a new combination. Games also receive these inputs.
 
-For keyboard and mouse play, open **Settings → Keyboard shortcut**. Click keys
+For keyboard recording, open **Settings → Recording keys**. Click keys
 on the on-screen keyboard to build one step, such as F8 or Ctrl + Shift + R.
 Choose **Next step** for an ordered sequence, such as G then G or Ctrl + K
 then Ctrl + R. Finish each next step within 1.2 seconds. You can keep a shared
@@ -16,6 +16,28 @@ modifier held between steps. Save to activate the shortcut, or choose **Clear
 all** and **Save** to turn it off. The keyboard shortcut works from the tray,
 alongside your controller shortcut. Games also receive the keystrokes.
 Choose keys that Windows and your keyboard send to applications.
+
+### Screenshots
+
+Open **Settings → Screenshot shortcut**, select a key such as F8, and choose
+**Save**. For a controller with a programmable button, assign that same key
+in the controller's software. A press saves a full-resolution PNG of the
+primary display in **Videos\PadClip**. You can take screenshots from the tray
+and during recording. Wait for a save to finish before taking another shot.
+
+Both keyboard shortcuts accept up to eight keys per step and eight steps.
+Choose different shortcuts so one won't trigger while you enter the other.
+For example, use F8 for screenshots and Ctrl + Shift + R for recording.
+Screenshots have no shortcut until you set one. For exclusive fullscreen
+games that produce black images, try borderless windowed mode.
+
+**Disable recording** grays out the recording controls, ignores controller
+and keyboard recording shortcuts, and saves any clip in progress.
+**Disable screenshots** grays out the screenshot shortcut and ignores it.
+These settings are independent and persist after exit. Uncheck either box
+to restore its saved shortcuts.
+
+### Recording
 
 A brief on-screen banner appears after the encoder accepts the first frame.
 The controller also pulses if it supports vibration. The status line
@@ -63,7 +85,8 @@ using your copy. PadClip shows the changelog after it reopens. Older copies
 without the button need the ZIP above once. Keep the extracted app in a
 folder you can write to.
 
-Only recording opens the display capture device, audio stream and encoder.
+Only recording starts the video encoder and audio stream. Screenshots use the
+Windows PNG encoder on demand and require no additional software.
 
 ### Building an update
 

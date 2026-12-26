@@ -10,6 +10,8 @@ using std::min;
 #include <mfreadwrite.h>
 #include <mmdeviceapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
+#include <wincodec.h>
 #include <strsafe.h>
 #include <windows.h>
 #include <wrl/client.h>
@@ -223,29 +225,101 @@ static HRESULT record(HWND window, HANDLE stop, const wchar_t *file,
   }
   return writer->Finalize();
 }
+static HRESULT outputPath(wchar_t *path, size_t capacity, bool screenshot) {
+  PWSTR dir = nullptr;
+  CHECK(SHGetKnownFolderPath(FOLDERID_Videos, KF_FLAG_CREATE, nullptr, &dir));
+  wchar_t folder[MAX_PATH];
+  HRESULT hr = StringCchPrintfW(folder, MAX_PATH, L"%ls\\PadClip", dir);
+  CoTaskMemFree(dir);
+  CHECK(hr);
+  if (!CreateDirectoryW(folder, nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+    return HRESULT_FROM_WIN32(GetLastError());
+  SYSTEMTIME s;
+  GetLocalTime(&s);
+  return StringCchPrintfW(path, capacity,
+                          L"%ls\\%ls-%04d%02d%02d-%02d%02d%02d-%03d.%ls",
+                          folder, screenshot ? L"Screenshot" : L"Clip",
+                          s.wYear, s.wMonth, s.wDay, s.wHour, s.wMinute,
+                          s.wSecond, s.wMilliseconds, screenshot ? L"png" : L"mp4");
+}
+
+// Windows Imaging Component writes lossless PNGs without starting Media Foundation.
+static HRESULT encodePNG(IStream *stream, UINT w, UINT h, UINT stride, BYTE *pixels) {
+  ComPtr<IWICImagingFactory> factory;
+  CHECK(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                         IID_PPV_ARGS(&factory)));
+  ComPtr<IWICBitmapEncoder> encoder;
+  CHECK(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder));
+  CHECK(encoder->Initialize(stream, WICBitmapEncoderNoCache));
+  ComPtr<IWICBitmapFrameEncode> frame;
+  CHECK(encoder->CreateNewFrame(&frame, nullptr));
+  CHECK(frame->Initialize(nullptr));
+  CHECK(frame->SetSize(w, h));
+  WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
+  CHECK(frame->SetPixelFormat(&format));
+  if (format != GUID_WICPixelFormat24bppBGR)
+    return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+  CHECK(frame->WritePixels(h, stride, h * stride, pixels));
+  CHECK(frame->Commit());
+  CHECK(encoder->Commit());
+  return stream->Commit(STGC_DEFAULT);
+}
+
+static HRESULT saveScreenshot(wchar_t *path, size_t capacity, HDC screen,
+                              int width, int height) {
+  if (!screen || width <= 0 || height <= 0)
+    return E_FAIL;
+  UINT stride = (width * 3u + 3u) & ~3u;
+  if ((UINT)height > UINT_MAX / stride)
+    return E_OUTOFMEMORY;
+  BITMAPINFO info = {};
+  info.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -height, 1, 24, BI_RGB};
+  void *pixels = nullptr;
+  HDC dc = CreateCompatibleDC(screen);
+  if (!dc)
+    return E_OUTOFMEMORY;
+  HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+  HGDIOBJ previous = bitmap ? SelectObject(dc, bitmap) : nullptr;
+  BOOL copied = previous && BitBlt(dc, 0, 0, width, height, screen, 0, 0,
+                                 SRCCOPY | CAPTUREBLT) && GdiFlush();
+  if (previous)
+    SelectObject(dc, previous);
+  DeleteDC(dc);
+  HRESULT hr = copied ? outputPath(path, capacity, true) : E_FAIL;
+  ComPtr<IStream> stream;
+  if (SUCCEEDED(hr))
+    hr = SHCreateStreamOnFileEx(path, STGM_WRITE | STGM_SHARE_EXCLUSIVE,
+                                FILE_ATTRIBUTE_NORMAL, TRUE, nullptr, &stream);
+  if (SUCCEEDED(hr)) {
+    hr = encodePNG(stream.Get(), width, height, stride, static_cast<BYTE *>(pixels));
+    stream.Reset();
+    if (FAILED(hr))
+      DeleteFileW(path);
+  }
+  if (bitmap)
+    DeleteObject(bitmap);
+  return hr;
+}
+
+extern "C" HRESULT captureScreenshot(wchar_t *path, size_t capacity) {
+  CHECK(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+  HDC screen = GetDC(nullptr);
+  HRESULT hr = saveScreenshot(path, capacity, screen, GetSystemMetrics(SM_CXSCREEN),
+                              GetSystemMetrics(SM_CYSCREEN));
+  if (screen)
+    ReleaseDC(nullptr, screen);
+  CoUninitialize();
+  return hr;
+}
+
 extern "C" HRESULT captureClip(HWND window, HANDLE stop, wchar_t *path,
                                size_t capacity, const wchar_t **stage) {
   *stage = L"initializing Windows capture";
   CHECK(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
   HRESULT hr = MFStartup(MF_VERSION);
   if (SUCCEEDED(hr)) {
-    PWSTR dir = nullptr;
     *stage = L"opening Videos folder";
-    hr = SHGetKnownFolderPath(FOLDERID_Videos, KF_FLAG_CREATE, nullptr, &dir);
-    wchar_t folder[MAX_PATH];
-    if (SUCCEEDED(hr))
-      hr = StringCchPrintfW(folder, MAX_PATH, L"%ls\\PadClip", dir);
-    CoTaskMemFree(dir);
-    if (SUCCEEDED(hr) && !CreateDirectoryW(folder, nullptr) &&
-        GetLastError() != ERROR_ALREADY_EXISTS)
-      hr = HRESULT_FROM_WIN32(GetLastError());
-    SYSTEMTIME s;
-    GetLocalTime(&s);
-    if (SUCCEEDED(hr))
-      hr = StringCchPrintfW(path, capacity,
-                            L"%ls\\Clip-%04d%02d%02d-%02d%02d%02d-%03d.mp4",
-                            folder, s.wYear, s.wMonth, s.wDay, s.wHour,
-                            s.wMinute, s.wSecond, s.wMilliseconds);
+    hr = outputPath(path, capacity, false);
     if (SUCCEEDED(hr))
       hr = record(window, stop, path, stage);
     MFShutdown();

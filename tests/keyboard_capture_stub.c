@@ -11,3 +11,8 @@ HRESULT captureClip(HWND window, HANDLE stop, wchar_t *out, size_t n,
   lstrcpynW(out, L"Keyboard test clip saved", (int)n);
   return S_OK;
 }
+
+HRESULT captureScreenshot(wchar_t *out, size_t n) {
+  lstrcpynW(out, L"Keyboard test screenshot saved", (int)n);
+  return S_OK;
+}

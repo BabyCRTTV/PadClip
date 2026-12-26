@@ -30,11 +30,12 @@ typedef struct {
 
 BOOL keyTransition(KeyState *state, const KeyBinding *binding, BYTE key,
                    BOOL down, ULONGLONG now);
-void keyboardLoad(HWND owner, const wchar_t *config);
-void keyboardEdit(HWND owner, const wchar_t *config);
+void keyboardLoad(HWND owner, const wchar_t *config, BOOL record, BOOL shots);
+typedef enum { KEY_NONE, KEY_RECORD, KEY_SCREENSHOT } KeyAction;
+void keyboardEdit(HWND owner, const wchar_t *config, KeyAction action);
 BOOL keyboardReady(void);
 void keyboardReset(void);
 void keyboardDismiss(void);
-BOOL keyboardInput(HRAWINPUT input, BOOL enabled);
+KeyAction keyboardInput(HRAWINPUT input, BOOL enabled);
 #endif
 #endif
